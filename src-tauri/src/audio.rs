@@ -39,8 +39,19 @@ const OPUS_RATES: [u32; 5] = [48_000, 24_000, 16_000, 12_000, 8_000];
 /// Formats the stream callbacks below implement, best first. F32 is what
 /// WASAPI hands out natively on Windows, so it costs no conversion.
 const USABLE_FORMATS: [SampleFormat; 2] = [SampleFormat::F32, SampleFormat::I16];
-/// 20 ms at the highest rate — the largest frame any buffer here has to hold.
-const MAX_FRAME: usize = 960;
+/// The fastest device rate the frame buffers below are sized for. Not an Opus
+/// limit — Opus tops out at 48 kHz and everything above is resampled down — but
+/// the *device* side of each 20 ms frame is counted at the device's own rate,
+/// and studio interfaces and some USB headsets run their mix format at 96 or
+/// 192 kHz.
+const MAX_DEVICE_HZ: u32 = 192_000;
+/// 20 ms at `MAX_DEVICE_HZ` — the largest frame any buffer here has to hold.
+///
+/// This was 960, "20 ms at the highest rate", which was true of Opus and not of
+/// the microphone. A 96 kHz mic hands the encoder 1920 samples per frame, the
+/// slice into a 960 buffer panicked, the encoder thread died with it, and from
+/// then on every captured sample was dropped and push-to-talk sent nothing.
+const MAX_FRAME: usize = (MAX_DEVICE_HZ / 50) as usize;
 /// A 20 ms Opus packet never exceeds 1275 bytes. This is slack.
 const MAX_PACKET: usize = 4_000;
 /// How many 20 ms frames a ring may hold — roughly 160 ms of slack.
@@ -529,6 +540,7 @@ fn build(
             let stats = report_stats;
             let (mut p_drops, mut p_frames, mut p_under, mut p_primes) = (0u64, 0u64, 0u64, 0u64);
             let mut p_mic = 0u64;
+            let mut tick = 0u64;
             while !report_stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_secs(1));
                 let drops = stats.in_drops.load(Ordering::Relaxed);
@@ -541,16 +553,27 @@ fn build(
                 // anyone holding the talk key. Zero here with a device listed
                 // above means the stream is open and dead.
                 let mic = stats.in_calls.load(Ordering::Relaxed);
-                eprintln!(
-                    "[audio] 1s mic {} frames {} drops {} underruns {} reprimes {} ringA {} ringB {}",
-                    mic - p_mic,
-                    frames - p_frames,
-                    drops - p_drops,
-                    under - p_under,
-                    primes - p_primes,
-                    stats.a_occ.load(Ordering::Relaxed),
-                    stats.b_occ.load(Ordering::Relaxed),
-                );
+                tick += 1;
+                // Every second only while samples are being dropped, which is
+                // the line that names a broken link; otherwise once a minute as
+                // a pulse. A line every second, forever, filled the 1 MB log in
+                // a few hours and pushed out the startup lines worth reading.
+                if drops != p_drops || tick.is_multiple_of(60) {
+                    eprintln!(
+                        "[audio] 1s mic {} frames {} drops {} underruns {} reprimes {} ringA {} ringB {}",
+                        mic - p_mic,
+                        frames - p_frames,
+                        drops - p_drops,
+                        under - p_under,
+                        primes - p_primes,
+                        stats.a_occ.load(Ordering::Relaxed),
+                        stats.b_occ.load(Ordering::Relaxed),
+                    );
+                }
+                // The size check at startup alone let one long run grow the
+                // log without bound. Once a second is plenty and costs a stat.
+                #[cfg(target_os = "windows")]
+                crate::log::rotate_if_big();
                 (p_drops, p_frames, p_under, p_primes) = (drops, frames, under, primes);
                 p_mic = mic;
             }
@@ -600,17 +623,9 @@ fn build_capture(
     out_tx: SyncSender<Frame>,
 ) -> Result<cpal::Stream> {
     let hz = cfg.sample_rate();
-    // What Opus will be fed. Equal to the device rate on a device that offers
-    // an Opus rate, which is the common case and costs nothing.
-    let opus_hz = if OPUS_RATES.contains(&hz) {
-        hz
-    } else {
-        nearest_opus(hz)
-    };
     // Ring A holds device-rate samples; the encoder consumes a device-rate
     // 20 ms and produces an Opus-rate 20 ms.
-    let frame = (hz / 50) as usize; // 20 ms at the device rate
-    let opus_frame = (opus_hz / 50) as usize; // 20 ms at the Opus rate
+    let (opus_hz, frame, opus_frame) = frame_sizes(hz)?;
     let rate = opus_rate(opus_hz)?;
     let ch = cfg.channels() as usize;
     let stream_cfg = cfg.config();
@@ -705,18 +720,7 @@ fn build_capture(
                 continue;
             }
 
-            // Opus will only accept exactly 20 ms at its own rate, so a short
-            // resample is padded rather than encoded at the wrong length.
-            let payload: &[i16] = match rs.as_mut() {
-                None => &pcm[..frame],
-                Some(r) => {
-                    let n = r.process(&pcm[..frame], &mut resampled[..opus_frame]);
-                    for s in resampled.iter_mut().take(opus_frame).skip(n) {
-                        *s = 0;
-                    }
-                    &resampled[..opus_frame]
-                }
-            };
+            let payload = to_opus(rs.as_mut(), &pcm[..frame], &mut resampled, opus_frame);
 
             let n = match enc.encode(payload, &mut packet) {
                 Ok(n) => n,
@@ -854,13 +858,7 @@ fn build_playback(
     // Decode at an Opus rate, then resample up or down to whatever the speakers
     // actually run at. Ring B holds device-rate samples, so the real-time
     // callback stays exactly as simple as it was.
-    let opus_hz = if OPUS_RATES.contains(&hz) {
-        hz
-    } else {
-        nearest_opus(hz)
-    };
-    let frame = (hz / 50) as usize; // 20 ms at the device rate
-    let opus_frame = (opus_hz / 50) as usize; // 20 ms at the Opus rate
+    let (opus_hz, frame, opus_frame) = frame_sizes(hz)?;
     let rate = opus_rate(opus_hz)?;
     let ch = cfg.channels() as usize;
     let stream_cfg = cfg.config();
@@ -1072,15 +1070,7 @@ fn build_playback(
                 // Mixed at the Opus rate, played at the device rate. Resampling
                 // after the mix rather than per source does the work once
                 // however many people are talking.
-                match rs.as_mut() {
-                    None => {
-                        prod.push_slice(&out[..opus_frame]);
-                    }
-                    Some(r) => {
-                        let n = r.process(&out[..opus_frame], &mut speakers[..frame]);
-                        prod.push_slice(&speakers[..n]);
-                    }
-                }
+                prod.push_slice(to_device(rs.as_mut(), &out[..opus_frame], &mut speakers, frame));
             }
         }
     })?;
@@ -1131,6 +1121,68 @@ fn select(
         Err(e) => {
             eprintln!("[audio] {e:#}");
             None
+        }
+    }
+}
+
+/// `(opus_hz, frame, opus_frame)` for a device rate: the Opus rate it is coded
+/// at, and 20 ms in samples at the device rate and at the Opus rate.
+///
+/// Refuses a rate whose frame would not fit the fixed buffers, so a device
+/// faster than `MAX_DEVICE_HZ` fails to build with its rate named in the log,
+/// instead of building fine and panicking the worker thread on the first frame.
+fn frame_sizes(hz: u32) -> Result<(u32, usize, usize)> {
+    // What Opus is fed. Equal to the device rate on a device that offers an
+    // Opus rate, which is the common case and costs nothing.
+    let opus_hz = if OPUS_RATES.contains(&hz) {
+        hz
+    } else {
+        nearest_opus(hz)
+    };
+    let frame = (hz / 50) as usize; // 20 ms at the device rate
+    let opus_frame = (opus_hz / 50) as usize; // 20 ms at the Opus rate
+    if frame == 0 || frame > MAX_FRAME {
+        return Err(anyhow!(
+            "{hz} Hz is outside what the audio buffers hold (up to {MAX_DEVICE_HZ} Hz)"
+        ));
+    }
+    Ok((opus_hz, frame, opus_frame))
+}
+
+/// One device-rate 20 ms frame as exactly 20 ms at the Opus rate.
+///
+/// Opus will only accept exactly 20 ms at its own rate, so a short resample is
+/// padded rather than encoded at the wrong length. `resampled` is the
+/// encoder's fixed buffer; only its first `opus_frame` samples are used.
+fn to_opus<'a>(
+    rs: Option<&mut Resampler>,
+    pcm: &'a [i16],
+    resampled: &'a mut [i16],
+    opus_frame: usize,
+) -> &'a [i16] {
+    match rs {
+        None => pcm,
+        Some(r) => {
+            let n = r.process(pcm, &mut resampled[..opus_frame]);
+            resampled[n..opus_frame].fill(0);
+            &resampled[..opus_frame]
+        }
+    }
+}
+
+/// One mixed Opus-rate frame as device-rate samples for ring B. `speakers` is
+/// the mixer's fixed buffer; at most `frame` samples of it are used.
+fn to_device<'a>(
+    rs: Option<&mut Resampler>,
+    mixed: &'a [i16],
+    speakers: &'a mut [i16],
+    frame: usize,
+) -> &'a [i16] {
+    match rs {
+        None => mixed,
+        Some(r) => {
+            let n = r.process(mixed, &mut speakers[..frame]);
+            &speakers[..n]
         }
     }
 }
@@ -1428,5 +1480,70 @@ mod tests {
     fn empty_input_writes_nothing() {
         let mut r = Resampler::new(48_000, 44_100);
         assert_eq!(r.process(&[], &mut [0; 10]), 0);
+    }
+
+    /// Every device rate seen in the wild, through the same buffers, helpers
+    /// and real libopus coder the encoder and mixer threads use. 96 kHz is the
+    /// one that shipped broken: the encoder sliced 1920 samples out of a
+    /// 960-sample buffer and its thread died on the first frame.
+    #[test]
+    fn frame_path_runs_at_every_device_rate() {
+        for hz in [
+            8_000, 16_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+        ] {
+            let (opus_hz, frame, opus_frame) = frame_sizes(hz).unwrap();
+            assert!(
+                OPUS_RATES.contains(&opus_hz),
+                "{hz}: {opus_hz} is not an Opus rate"
+            );
+            assert_eq!(frame, (hz / 50) as usize);
+            assert_eq!(opus_frame, (opus_hz / 50) as usize);
+            let rate = opus_rate(opus_hz).unwrap();
+
+            // Capture side, as in `build_capture`.
+            let enc = Encoder::new(rate, Channels::Mono, Application::Voip).unwrap();
+            let mut pcm = [0i16; MAX_FRAME];
+            let mut resampled = [0i16; MAX_FRAME];
+            let mut packet = [0u8; MAX_PACKET];
+            let mut up = (hz != opus_hz).then(|| Resampler::new(hz, opus_hz));
+
+            // Playback side, as in `build_playback`.
+            let mut dec = Decoder::new(rate, Channels::Mono).unwrap();
+            let mut out = [0i16; MAX_FRAME];
+            let mut speakers = [0i16; MAX_FRAME];
+            let mut down = (hz != opus_hz).then(|| Resampler::new(opus_hz, hz));
+
+            let mut t = 0usize;
+            for _ in 0..50 {
+                for s in pcm[..frame].iter_mut() {
+                    // A 440 Hz tone, so Opus has something real to code.
+                    let x = t as f64 * 440.0 * std::f64::consts::TAU / hz as f64;
+                    *s = (x.sin() * 8_000.0) as i16;
+                    t += 1;
+                }
+                let payload = to_opus(up.as_mut(), &pcm[..frame], &mut resampled, opus_frame);
+                assert_eq!(payload.len(), opus_frame, "{hz}: Opus got the wrong length");
+                let n = enc.encode(payload, &mut packet).unwrap();
+                assert!(n > 0);
+
+                let got = dec
+                    .decode(Some(&packet[..n]), &mut out[..opus_frame], false)
+                    .unwrap();
+                assert_eq!(got, opus_frame);
+                let played = to_device(down.as_mut(), &out[..opus_frame], &mut speakers, frame);
+                assert!(
+                    played.len() <= frame && played.len() + 2 >= frame,
+                    "{hz}: {} samples for a {frame}-sample frame",
+                    played.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rates_beyond_the_buffers_are_refused_not_panicked() {
+        assert!(frame_sizes(MAX_DEVICE_HZ).is_ok());
+        assert!(frame_sizes(384_000).is_err());
+        assert!(frame_sizes(0).is_err());
     }
 }

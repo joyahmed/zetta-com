@@ -14,6 +14,7 @@
 use std::fs::OpenOptions;
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
@@ -21,6 +22,9 @@ use windows::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
 /// Small on purpose. This is a diagnostic for the last few runs, not an audit
 /// trail, and it lives in the same directory as the settings.
 const MAX_BYTES: u64 = 1_000_000;
+
+/// Where `to_file` pointed stderr, for `rotate_if_big`.
+static PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// Send stderr to `%APPDATA%\com.joy.zetta-com\zetta-com.log`, and say where.
 ///
@@ -44,14 +48,45 @@ pub fn to_file() -> Option<PathBuf> {
         let _ = std::fs::remove_file(&path);
     }
 
-    let file = OpenOptions::new().create(true).append(true).open(&path).ok()?;
+    point_stderr_at(&path)?;
+    let _ = PATH.set(path.clone());
+    Some(path)
+}
+
+/// Start a fresh log once this one passes `MAX_BYTES`, keeping the full one
+/// beside it as `zetta-com.old.log`.
+///
+/// The check in `to_file` only runs at startup, and the app is left running for
+/// days, so on its own it let one run grow the file without limit. Renamed
+/// rather than deleted: Rust opens files with delete sharing, so the rename
+/// succeeds while stderr still holds the old file, and the lines just before a
+/// fault are the ones worth keeping. Best-effort like everything here.
+pub fn rotate_if_big() {
+    let Some(path) = PATH.get() else { return };
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) <= MAX_BYTES {
+        return;
+    }
+    let old = path.with_file_name("zetta-com.old.log");
+    let _ = std::fs::remove_file(&old);
+    if std::fs::rename(path, &old).is_ok() {
+        let _ = point_stderr_at(path);
+    }
+}
+
+fn point_stderr_at(path: &std::path::Path) -> Option<()> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
 
     // Leaked deliberately. The handle has to stay open for the whole run, and
     // the process exiting is what closes it; dropping the File here would shut
-    // stderr again the moment this returns.
+    // stderr again the moment this returns. On rotation the previous handle is
+    // leaked too rather than closed: another thread may be mid-write on it, and
+    // one handle per megabyte of log is nothing.
     let handle = HANDLE(file.as_raw_handle());
     std::mem::forget(file);
     unsafe { SetStdHandle(STD_ERROR_HANDLE, handle).ok()? };
-
-    Some(path)
+    Some(())
 }
