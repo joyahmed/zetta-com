@@ -20,6 +20,7 @@ mod notify;
 mod room;
 mod session;
 mod state;
+mod status;
 #[cfg(target_os = "windows")]
 mod winshell;
 
@@ -62,10 +63,12 @@ fn bring_up(
         Ok(s) => {
             eprintln!("[net] auto-started on {port} -> {}", cfg.peer);
             notify::session_restart();
+            status::ok();
             Some(s)
         }
         Err(e) => {
             eprintln!("[net] auto-start failed: {e:#}");
+            status::error(format!("auto-start failed: {e:#}"));
             None
         }
     }
@@ -348,6 +351,10 @@ pub fn run() {
                 });
             }
 
+            // Last, so the first status.json already knows whether the
+            // transport came up. See `status`.
+            status::spawn(app.handle().clone());
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -359,6 +366,14 @@ pub fn run() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Tray Quit ends here. status.json says the app stopped on purpose,
+            // so a reader can tell that from a crash (which leaves
+            // `running: true` going stale).
+            if let tauri::RunEvent::Exit = event {
+                status::exit(app);
+            }
+        });
 }
