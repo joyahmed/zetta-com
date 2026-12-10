@@ -20,6 +20,7 @@ mod notify;
 mod room;
 mod session;
 mod state;
+mod status;
 #[cfg(target_os = "windows")]
 mod winshell;
 
@@ -62,10 +63,12 @@ fn bring_up(
         Ok(s) => {
             eprintln!("[net] auto-started on {port} -> {}", cfg.peer);
             notify::session_restart();
+            status::ok();
             Some(s)
         }
         Err(e) => {
             eprintln!("[net] auto-start failed: {e:#}");
+            status::error(format!("auto-start failed: {e:#}"));
             None
         }
     }
@@ -79,18 +82,13 @@ pub fn run() {
     // Before anything else, and before anything that can fail: a release build
     // has no stderr, so until this runs every diagnostic in the app is written
     // to nowhere. See `log`.
+    //
+    // The "starting" line itself is written in `setup`, not here: a second
+    // launch (`--dnd on` from a dashboard, or a double-click) opens the same log and
+    // exits inside the single-instance plugin, and a start line from it would
+    // tell anyone reading the log that the app had restarted when it had not.
     #[cfg(target_os = "windows")]
-    {
-        let where_to = log::to_file();
-        eprintln!(
-            "--- Zetta Com {} starting, pid {} ---",
-            env!("CARGO_PKG_VERSION"),
-            std::process::id()
-        );
-        if let Some(path) = where_to {
-            eprintln!("[log] {}", path.display());
-        }
-    }
+    let log_path = log::to_file();
 
     // Windows resolves a toast's name and icon from the process
     // AppUserModelID, and without one the notification library falls back to
@@ -118,8 +116,18 @@ pub fn run() {
     //
     // The override is the exception on purpose. Running two deliberately, for
     // testing, is the one time a second instance is wanted.
+    //
+    // A later launch with `--dnd on|off|toggle` is a remote control, not a
+    // person opening the app: it switches DND here and shows nothing. The
+    // second process exits inside the plugin, before any window of its own.
     if config::port_override().is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(arg) = config::dnd_arg(&argv) {
+                let now = audio::DND.load(std::sync::atomic::Ordering::Relaxed);
+                eprintln!("[app] --dnd {arg:?} from another launch");
+                commands::apply_dnd(app, arg.apply(now));
+                return;
+            }
             eprintln!("[app] already running — showing the existing window");
             reveal(app);
         }));
@@ -188,6 +196,20 @@ pub fn run() {
             keys::shortcuts,
         ])
         .setup(move |app| {
+            // Only the instance that stays running gets this far: a second
+            // launch has already exited inside the single-instance plugin.
+            #[cfg(target_os = "windows")]
+            {
+                eprintln!(
+                    "--- Zetta Com {} starting, pid {} ---",
+                    env!("CARGO_PKG_VERSION"),
+                    std::process::id()
+                );
+                if let Some(path) = &log_path {
+                    eprintln!("[log] {}", path.display());
+                }
+            }
+
             // The window is configured hidden, and revealed here — before
             // anything that can fail, so a broken tray leaves a visible window
             // rather than a process with no way to reach it.
@@ -196,11 +218,19 @@ pub fn run() {
             // one launch that matters: a login start would paint the whole
             // window, then hide it a moment later, so every boot would flash the
             // app on screen and take focus off whatever the user was doing.
+            //
+            // `--dnd` with no copy running starts this one in the tray with DND
+            // as asked, rather than refusing: the caller wanted a running
+            // intercom in that state, and a window popping up for a remote
+            // control would be a surprise. DND is still never saved.
             let autostarted = config::autostarted();
-            if !autostarted {
-                reveal(app.handle());
-            } else {
+            let dnd_arg = config::dnd_arg(&std::env::args().collect::<Vec<_>>());
+            if autostarted {
                 eprintln!("[app] started by Windows — staying in the tray");
+            } else if dnd_arg.is_some() {
+                eprintln!("[app] started with --dnd — staying in the tray");
+            } else {
+                reveal(app.handle());
             }
 
             let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
@@ -248,6 +278,10 @@ pub fn run() {
                 .build(app)?;
 
             notify::init(app.handle().clone());
+            // After the tray item exists, so its tick matches.
+            if let Some(arg) = dnd_arg {
+                commands::apply_dnd(app.handle(), arg.apply(false));
+            }
             let cfg = config::load(app.handle()).unwrap_or_default();
             audio::HEADPHONES.store(cfg.headphones, std::sync::atomic::Ordering::Relaxed);
             audio::set_gains(&cfg.volumes);
@@ -317,6 +351,10 @@ pub fn run() {
                 });
             }
 
+            // Last, so the first status.json already knows whether the
+            // transport came up. See `status`.
+            status::spawn(app.handle().clone());
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -328,6 +366,14 @@ pub fn run() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Tray Quit ends here. status.json says the app stopped on purpose,
+            // so a reader can tell that from a crash (which leaves
+            // `running: true` going stale).
+            if let tauri::RunEvent::Exit = event {
+                status::exit(app);
+            }
+        });
 }

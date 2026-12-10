@@ -142,6 +142,38 @@ encoder. Each remote talker needs its own decoder *and* its own jitter buffer;
 a mixer sums them into the playback ring. Feeding two peers through one decoder
 produces garbage.
 
+**Other programs control it by argv and read it from a file, never by parsing
+the log.** Added 2026-12-10 for a machine dashboard.
+
+- `zetta-com.exe --dnd on|off|toggle` (also `--dnd=on`). A copy already running
+  gets it through the single-instance callback and shows no window; the launch
+  that carried it exits at once. With no copy running, the app starts in the
+  tray (as `--autostart` does) with DND as asked. An unknown value does
+  nothing. DND is still never saved. Not with `--port`: that turns
+  single-instance off, so it would start a second copy.
+- `%APPDATA%\com.joy.zetta-com\status.json`, beside `transport.json`, written
+  as a temporary file and then renamed into place. It is written at start,
+  within 2 s of a change, every 15 s anyway, and with `running: false` on
+  Quit. Fields: `schema` (1), `app` ("zetta-com"), `version`, `pid`,
+  `running`, `started_at`, `updated_at` (RFC 3339 UTC), `dnd`, `listening`
+  (transport up), `port` (null when stopped), `peers` (in the roster),
+  `connected` (heard from recently), `last_error` (last failed start, null
+  once a start works). If `running` is true but `updated_at` is more than about
+  30 s old, the process died without saying so.
+- The log rotates while the app runs: past 1 MB it becomes `zetta-com.old.log`,
+  keeping one old file. It is checked once a second by the audio thread and
+  every 2 s by the status writer, so a stopped transport rotates too. The
+  "starting" line is written in `setup`, so a launch that only forwards
+  `--dnd` does not look like a restart.
+- **The window is not destroyed when it is hidden**, even though that would
+  free roughly 80 MB of WebView2. The window *is* the notification layer:
+  presence tones, the voice blip and the message toast all run in its
+  JavaScript (`src/utils/sounds.ts`, `src/hooks/useMessages.ts`) while it sits
+  hidden in the tray. Destroying it would make a hidden intercom silent. Asking
+  WebView2 for its low memory target while hidden is the gentler option. It
+  needs `webview2-com` pinned to Tauri's version and a measurement, so it is
+  left for later.
+
 ---
 
 ## Wire format

@@ -38,8 +38,13 @@ pub fn net_start(
     // fails with "address already in use" against ourselves.
     *guard = None;
     *guard = Some(
-        session::start(port, &peer, &manual, labels, saved_order, saved_pass, prefs, ptt.0.clone(), targets.aim.clone()).map_err(|e| format!("{e:#}"))?,
+        session::start(port, &peer, &manual, labels, saved_order, saved_pass, prefs, ptt.0.clone(), targets.aim.clone()).map_err(|e| {
+            let msg = format!("{e:#}");
+            crate::status::error(format!("start failed: {msg}"));
+            msg
+        })?,
     );
+    crate::status::ok();
     drop(guard);
     crate::notify::session_restart();
 
@@ -505,6 +510,9 @@ pub fn apply_dnd(app: &tauri::AppHandle, on: bool) {
     }
     eprintln!("[app] do not disturb {}", if on { "on" } else { "off" });
     crate::notify::dnd(on);
+    // Now, not at the next tick: whoever switched it (a dashboard's --dnd) reads
+    // status.json straight after.
+    crate::status::poke(app);
 }
 
 /// Turn do-not-disturb on or off from the window.

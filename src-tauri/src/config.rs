@@ -359,6 +359,52 @@ pub fn port_override() -> Option<u16> {
     None
 }
 
+/// What `--dnd` asked for. Another program (a dashboard) switches do-not-disturb by
+/// launching the app again with it: the single-instance callback hands the
+/// argument to the running copy, and the second process exits without a window.
+///
+/// `zetta-com.exe --dnd on|off|toggle` (or `--dnd=on`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DndArg {
+    On,
+    Off,
+    Toggle,
+}
+
+impl DndArg {
+    /// The state DND should end up in, given the state it is in now.
+    pub fn apply(self, now: bool) -> bool {
+        match self {
+            DndArg::On => true,
+            DndArg::Off => false,
+            DndArg::Toggle => !now,
+        }
+    }
+}
+
+/// `--dnd` from an argument list, the program name first, as both
+/// `std::env::args` and the single-instance callback give it. An unknown value
+/// is `None` rather than a guess: a typo must not switch anything.
+pub fn dnd_arg<S: AsRef<str>>(args: &[S]) -> Option<DndArg> {
+    let mut it = args.iter().skip(1).map(|a| a.as_ref());
+    while let Some(a) = it.next() {
+        let val = if a == "--dnd" {
+            it.next()
+        } else if let Some(v) = a.strip_prefix("--dnd=") {
+            Some(v)
+        } else {
+            continue;
+        };
+        return match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("on") => Some(DndArg::On),
+            Some("off") => Some(DndArg::Off),
+            Some("toggle") => Some(DndArg::Toggle),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// `None` when there is nothing saved yet, or when what is saved cannot be
 /// read. A corrupt config must not stop the app launching — it just means the
 /// window opens stopped, which is recoverable manually.
@@ -418,6 +464,29 @@ pub fn save(app: &AppHandle, cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dnd_arg_reads_every_spelling_and_refuses_a_typo() {
+        let p = |s: &[&str]| dnd_arg(s);
+        assert_eq!(p(&["zetta-com.exe", "--dnd", "on"]), Some(DndArg::On));
+        assert_eq!(p(&["x", "--dnd", "OFF"]), Some(DndArg::Off));
+        assert_eq!(p(&["x", "--port", "9002", "--dnd=toggle"]), Some(DndArg::Toggle));
+        assert_eq!(p(&["x", "--dnd", "maybe"]), None);
+        assert_eq!(p(&["x", "--dnd"]), None);
+        assert_eq!(p(&["x", "--autostart"]), None);
+        // The program name is never read as an argument.
+        assert_eq!(p(&["--dnd=on"]), None);
+        assert_eq!(p(&[]), None);
+    }
+
+    #[test]
+    fn dnd_arg_applies_to_the_current_state() {
+        for now in [false, true] {
+            assert!(DndArg::On.apply(now));
+            assert!(!DndArg::Off.apply(now));
+            assert_eq!(DndArg::Toggle.apply(now), !now);
+        }
+    }
 
     #[test]
     fn a_config_from_before_sounds_existed_still_loads() {
